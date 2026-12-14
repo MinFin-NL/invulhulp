@@ -6,8 +6,8 @@
          gemeten headerhoogte telt hem mee. -->
     <nldd-status-bar
       variant="warning"
-      text="Dit is een bètaversie van dit hulpmiddel. Vragen of feedback? innovatiemanagamentfinancien@minfin.nl"
-      href="mailto:innovatiemanagamentfinancien@minfin.nl"
+      text="Dit is een bètaversie van dit hulpmiddel. Vragen of feedback? innovatiemanagementfinancien@minfin.nl"
+      href="mailto:innovatiemanagementfinancien@minfin.nl"
     />
 
     <!-- Inside a dossier the header is an app toolbar, as in the RegelRecht
