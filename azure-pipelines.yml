@@ -3,6 +3,15 @@ trigger:
     include:
       - main
 
+resources:
+  repositories:
+    # Shared pipeline templates (cleanup-old-versions). Pinned to a tag: bump it on purpose.
+    - repository: templates
+      type: github
+      name: minfin-nl/azure_pipeline_templates
+      ref: refs/tags/v1
+      endpoint: service connection github minfin-nl
+
 pool:
   name: alz-p-mgmt-we-ccoe-pool
 
@@ -70,13 +79,16 @@ stages:
               scriptType: bash
               scriptLocation: inlineScript
               inlineScript: |
+                set -euo pipefail
                 ACR_LOGIN_SERVER=$(az acr list --resource-group "$RESOURCE_GROUP" --query "[0].loginServer" -o tsv)
                 az acr login --name "${ACR_LOGIN_SERVER%%.*}"
                 docker build -f Dockerfile.backend \
                   -t "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG" \
                   -t "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:latest" .
-                docker push "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG"
-                docker push "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:latest"
+                if [ "$BUILD_SOURCEBRANCH" = "refs/heads/main" ]; then
+                  docker push "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG"
+                  docker push "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:latest"
+                fi
 
           - task: AzureCLI@2
             displayName: Build and push frontend
@@ -89,19 +101,23 @@ stages:
               scriptType: bash
               scriptLocation: inlineScript
               inlineScript: |
+                set -euo pipefail
                 ACR_LOGIN_SERVER=$(az acr list --resource-group "$RESOURCE_GROUP" --query "[0].loginServer" -o tsv)
                 az acr login --name "${ACR_LOGIN_SERVER%%.*}"
                 docker build -f Dockerfile.frontend \
                   -t "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:$IMAGE_TAG" \
                   -t "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:latest" .
-                docker push "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:$IMAGE_TAG"
-                docker push "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:latest"
+                if [ "$BUILD_SOURCEBRANCH" = "refs/heads/main" ]; then
+                  docker push "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:$IMAGE_TAG"
+                  docker push "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:latest"
+                fi
 
   - stage: Deploy
     displayName: Deploy to Container Apps
     dependsOn: Build
     # Only main deploys. PR validation runs (Build.SourceBranch =
-    # refs/pull/<n>/merge) still build and push their images, but must not touch
+    # refs/pull/<n>/merge) build their images but don't push them (they would
+    # take up the versions the Cleanup job keeps), and must not touch
     # the Container Apps: a PR run and a main run that overlap both call
     # `az containerapp update` on the same app, and the second one fails with
     # ContainerAppOperationInProgress.
@@ -439,3 +455,29 @@ stages:
                   --rule-name "Allowed range 4" \
                   --ip-address "$ALLOWED_IP_4" \
                   --action Allow
+
+      # Keep the last 3 images per repo and revisions per app. Shared template:
+      # minfin-nl/azure_pipeline_templates. The registry is shared with other apps,
+      # so list only invulhulp's own repos here.
+      # A separate job, so a slow cleanup can't time out the deploy: the first run
+      # has a backlog of ~1400 images and manifests at a few seconds each.
+      - job: Cleanup
+        displayName: Clean up old images and revisions
+        dependsOn: Deploy
+        timeoutInMinutes: 240
+        steps:
+          - checkout: none
+          - template: steps/cleanup-old-versions.yml@templates
+            parameters:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              resourceGroup: $(RESOURCE_GROUP)
+              keepVersions: 3
+              # Images are tagged with the git SHA, not the build id. `latest` doesn't match.
+              tagPattern: '^[0-9a-f]{40}$'
+              imageTag: $(Build.SourceVersion)
+              apps:
+                - $(BACKEND_APP)
+                - $(FRONTEND_APP)
+              repos:
+                - $(BACKEND_IMAGE)
+                - $(FRONTEND_IMAGE)
