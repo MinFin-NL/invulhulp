@@ -9,7 +9,7 @@ resources:
     - repository: templates
       type: github
       name: minfin-nl/azure_pipeline_templates
-      ref: refs/tags/v1
+      ref: refs/tags/v1.1
       endpoint: service connection github minfin-nl
 
 pool:
