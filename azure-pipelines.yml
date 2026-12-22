@@ -39,6 +39,14 @@ variables:
     value: invulhulp-data
   - name: LANCEDB_BLOB_CONTAINER
     value: lancedb
+  # Sizing (--cpu/--memory/--min-replicas/--max-replicas in the Deploy stage;
+  # keep create and update in sync, create only runs once):
+  # - Backend 0.5 vCPU / 1Gi: memory peaked at 579 MiB (30 days to 2026-12-22),
+  #   so 0.5Gi would OOM. Max must stay 1: collab rooms live in memory.
+  # - Min 0 on both apps: collab clients wait up to 90s for a cold start before
+  #   they seed a dossier themselves (UNREACHABLE_SEED_S in
+  #   src/collab/dossierTransport.ts). Keep that above the real start-up time,
+  #   or content can be duplicated.
   # PUBLIC_URL (frontend external URL) is supplied by the invulhulp-secrets variable
   # group. It drives the OIDC redirect/logout URIs and must match the redirectUris
   # baked into the Keycloak findocs realm.
@@ -227,8 +235,8 @@ stages:
                     --name "$BACKEND_APP" \
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG" \
-                    --min-replicas 1 \
-                    --max-replicas 1 \
+                    --cpu 0.5 --memory 1.0Gi \
+                    --min-replicas 0 --max-replicas 1 \
                     --set-env-vars \
                       "CORS_ORIGINS=*" \
                       "LANCEDB_PATH=${LANCEDB_URI}" \
@@ -304,7 +312,7 @@ stages:
                       "session-secret=${SESSION_SECRET}" \
                       "storage-key=${STORAGE_KEY}" \
                     --cpu 0.5 --memory 1.0Gi \
-                    --min-replicas 1 --max-replicas 1
+                    --min-replicas 0 --max-replicas 1
                 fi
 
                 # Mount the Azure Files share at /data. The CLI has no flag for
@@ -374,7 +382,8 @@ stages:
                     --name "$FRONTEND_APP" \
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:$IMAGE_TAG" \
-                    --min-replicas 1 \
+                    --cpu 0.25 --memory 0.5Gi \
+                    --min-replicas 0 --max-replicas 1 \
                     --set-env-vars "BACKEND_URL=${BACKEND_URL}"
                 else
                   az containerapp create \
@@ -389,7 +398,7 @@ stages:
                     --target-port 80 \
                     --env-vars "BACKEND_URL=${BACKEND_URL}" \
                     --cpu 0.25 --memory 0.5Gi \
-                    --min-replicas 1 --max-replicas 3
+                    --min-replicas 0 --max-replicas 1
                 fi
 
           - task: AzureCLI@2

@@ -30,6 +30,13 @@
         text="Opslaan op de server lukt even niet. Je antwoorden staan wel op dit apparaat bewaard — bij de volgende wijziging probeert de app het opnieuw."
       />
 
+      <nldd-banner
+        variant="accent"
+        v-if="store.activeDossierId && waitingForServer.has(store.activeDossierId)"
+        role="status"
+        text="De server wordt gestart. Dit kan ruim een minuut duren. Tot die tijd kunnen antwoorden leeg lijken; wacht even met invullen."
+      />
+
       <!-- Sections another party fills in: say so, and say that AI Modus keeps
            its hands off, so nobody wonders where an answer came from. -->
       <nldd-banner
@@ -84,7 +91,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Section } from '../models/Assessment'
-import { useAssessmentStore, saveStatus, lastSavedAt } from '../stores/assessmentStore'
+import { useAssessmentStore, saveStatus, lastSavedAt, waitingForServer } from '../stores/assessmentStore'
 import { isQuestionVisible } from '../utils/answerRefs'
 import QuestionItem from './QuestionItem.vue'
 

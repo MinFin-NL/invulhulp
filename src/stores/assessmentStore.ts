@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { Answers, AnswerRevision, AnswerSourceMeta, QuestionAttachment, RiskLevelValue } from '../models/Assessment'
 import {
@@ -176,6 +176,10 @@ export const lastSavedAt = ref<number | null>(null)
 // are never touched by the mirror. Module scope so docs never get persisted.
 // Phase 2 attaches WebSocket transport to these same docs.
 const dossierDocs = new Map<DossierId, DossierDoc>()
+
+/** Dossiers still waiting for the server's copy (it may be waking up). Until
+ *  then answers can look empty and changes are held back, so the UI says so. */
+export const waitingForServer = reactive(new Set<DossierId>())
 
 // Question types whose answer is an option label, not prose: stored verbatim in
 // the CRDT so it survives byte-equal (see DossierDoc.setAnswer's `opaque`).
@@ -469,6 +473,7 @@ export const useAssessmentStore = defineStore('assessment', {
       for (const id of ids) {
         dossierDocs.get(id)?.destroy()
         dossierDocs.delete(id)
+        waitingForServer.delete(id)
         unsyncedIds.delete(id)
       }
       await Promise.all(ids.map((id) => purgeDossierLocalState(id)))
@@ -504,6 +509,7 @@ export const useAssessmentStore = defineStore('assessment', {
       // next edit.
       disconnectAll()
       dossierDocs.clear()
+      waitingForServer.clear()
 
       // Drop local dossiers that synced before but are now denied/gone: the
       // localStorage cache is per-browser, not per-user, so this is either a
@@ -675,6 +681,7 @@ export const useAssessmentStore = defineStore('assessment', {
       // Drop the live connection and the offline CRDT copy, otherwise the
       // dossier's answers stay readable in IndexedDB after "verwijderen".
       void purgeDossierLocalState(id)
+      waitingForServer.delete(id)
       dossierDocs.get(id)?.destroy()
       dossierDocs.delete(id)
       delete this.dossiers[id]
@@ -840,13 +847,15 @@ export const useAssessmentStore = defineStore('assessment', {
       if (dossier.myRole === 'viewer') {
         doc.seedFrom(payloadOf(dossier))
       } else {
-        connectDossier(doc.doc, dossierId, () => {
+        const onReady = () => {
+          waitingForServer.delete(dossierId)
           doc.seedFrom(payloadOf(dossier))
           // Push once after seeding: neither the seed nor the IndexedDB restore
           // pushes, yet both can carry edits the server hasn't seen (typing
           // into a bound editor before the seed, an offline session).
           this.schedulePush(dossierId)
-        })
+        }
+        connectDossier(doc.doc, dossierId, onReady, () => waitingForServer.add(dossierId))
       }
       return doc
     },

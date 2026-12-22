@@ -44,6 +44,23 @@ const providers = new Map<string, Provider>()
 // keeps the stored data, so it re-hydrates on the next open.
 const idbPersistences = new Map<string, IdbPersistence>()
 const connecting = new Set<string>()
+// The running wait for a dossier's first room sync, see connectDossier.
+const seedWaits = new Map<string, ReturnType<typeof setInterval>>()
+
+/** Seconds before a wait for the room counts as slow (the UI then says so). */
+const SLOW_SYNC_S = 2
+/** Browser offline: seed from local JSON after this, so offline work works. */
+const OFFLINE_SEED_S = 4
+/** Connected, but the room never syncs (broken server). */
+const SILENT_ROOM_SEED_S = 15
+/** Online, but no connection. Both container apps scale to zero; one after the
+ *  other they took up to ~70s to start (measured 2026-12-22). */
+const UNREACHABLE_SEED_S = 90
+
+function stopSeedWait(dossierId: string): void {
+  clearInterval(seedWaits.get(dossierId))
+  seedWaits.delete(dossierId)
+}
 // Fired when a dossier's provider first exists, so a bound editor can add its
 // collaboration caret once the awareness channel is live.
 const providerReadyCbs = new Map<string, Set<() => void>>()
@@ -291,11 +308,18 @@ export function onPresence(dossierId: string, cb: (users: PresentUser[]) => void
  * Attach live sync to a dossier's doc. Idempotent per dossier id.
  *
  * `onReady` implements the seed-once pattern: it fires after the first sync with
- * the room (or a short fallback if no server), and the caller seeds the doc from
+ * the room (or a fallback if there is no server), and the caller seeds the doc from
  * stored JSON *iff the room was empty* — so exactly one peer seeds and the rest
  * receive that state instead of independently constructing (and duplicating) it.
+ *
+ * `onSlow` fires once if that takes more than a moment (server waking up).
  */
-export function connectDossier(doc: Y.Doc, dossierId: string, onReady: () => void): void {
+export function connectDossier(
+  doc: Y.Doc,
+  dossierId: string,
+  onReady: () => void,
+  onSlow?: () => void,
+): void {
   // node/jsdom — no transport. Node ≥21 has a global WebSocket, so also check
   // for IndexedDB (browser-only) or headless test runs crash in y-indexeddb.
   if (typeof WebSocket === 'undefined' || typeof indexedDB === 'undefined') { onReady(); return }
@@ -339,8 +363,11 @@ export function connectDossier(doc: Y.Doc, dossierId: string, onReady: () => voi
       let wsReady = false
       let fired = false
       const maybeReady = () => {
+        // Torn down while waiting: this doc is no longer the live one.
+        if (providers.get(dossierId) !== provider) return
         if (!fired && idbReady && wsReady) {
           fired = true
+          stopSeedWait(dossierId)
           onReady()
         }
       }
@@ -358,17 +385,30 @@ export function connectDossier(doc: Y.Doc, dossierId: string, onReady: () => voi
         wsReady = true
         maybeReady()
       })
-      // Offline fallback so a first-ever open still seeds and works. Guarded
-      // by wsconnected: a live but slow handshake waits for the real sync
-      // instead of racing it (that race is how the pre-g2 state got poisoned).
-      setTimeout(() => {
-        idbReady = true
-        if (!provider.wsconnected) wsReady = true
+      // Fallbacks for when the room never answers. Seeding without the room's
+      // state risks the duplication above, so while the browser is online we
+      // sit out a cold start of both containers first. Ticks, not wall time: a
+      // laptop waking from sleep must not find the whole wait already used up.
+      let ticks = 0
+      let connectedTicks = 0
+      const timer = setInterval(() => {
+        if (fired) return stopSeedWait(dossierId)
+        ticks++
+        connectedTicks = provider.wsconnected ? connectedTicks + 1 : 0
+        if (ticks === SLOW_SYNC_S) onSlow?.()
+        // Storage that never answers must not block a room that did.
+        if (ticks >= OFFLINE_SEED_S) idbReady = true
+        const offline = !provider.wsconnected && navigator.onLine === false
+        if (
+          (offline && ticks >= OFFLINE_SEED_S) ||
+          connectedTicks >= SILENT_ROOM_SEED_S ||
+          (!provider.wsconnected && ticks >= UNREACHABLE_SEED_S)
+        ) {
+          wsReady = true
+        }
         maybeReady()
-      }, 4000)
-      // Last resort — connected but never syncing (broken server): without
-      // this, a first-ever open would never seed and the editor stays empty.
-      setTimeout(() => { idbReady = true; wsReady = true; maybeReady() }, 15000)
+      }, 1000)
+      seedWaits.set(dossierId, timer)
     },
   )
 }
@@ -377,6 +417,7 @@ export function connectDossier(doc: Y.Doc, dossierId: string, onReady: () => voi
  *  once the IndexedDB connection is actually closed — callers that want to
  *  delete that database have to wait for it, or the delete blocks. */
 function disconnectDossier(dossierId: string): Promise<void> {
+  stopSeedWait(dossierId)
   const p = providers.get(dossierId)
   if (p) {
     p.destroy()

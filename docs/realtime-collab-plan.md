@@ -300,8 +300,11 @@ story, no sidecar: chosen.
 - **`y-indexeddb` attached per dossier** in `connectDossier`: each doc hydrates
   from IndexedDB and persists edits there as CRDT ops. **Seed ordering is the
   correctness crux**: `onReady` (which triggers seed-if-empty) now waits for
-  *both* `idb.whenSynced` and the WS `sync` (4 s fallback), so we never seed a
+  *both* `idb.whenSynced` and the WS `sync`, so we never seed a
   duplicate of what IndexedDB is about to hydrate.
+- **Fallback without a room sync:** 4 s when the browser is offline, 15 s when
+  connected but silent, 90 s when online but unreachable. The last one covers a
+  cold start: both container apps scale to zero.
 - **Why it matters over the old path:** the Pinia-snapshot + seed-once path
   *loses* an offline edit when the room already has state (seed-once skips, and
   the snapshot doesn't merge). IndexedDB keeps the offline edit as CRDT ops that
