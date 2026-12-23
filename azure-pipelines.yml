@@ -44,21 +44,16 @@ variables:
     value: stinvulhulpinnod
   - name: FILE_SHARE
     value: invulhulp-data
-  - name: STORAGE_MOUNT_NAME
-    value: invulhulp-data
-  - name: LANCEDB_BLOB_CONTAINER
-    value: lancedb
-  # The mount the backend uses for /data. Same share as STORAGE_MOUNT_NAME, but
-  # signed in with FILES_IDENTITY instead of the account key (preview, 2026-12).
-  # To go back to the key: set this to invulhulp-data and deploy.
+  # The mount the backend uses for /data. It signs in with FILES_IDENTITY
+  # (preview, 2026-12): shared keys are off on this storage account.
   - name: DATA_MOUNT_NAME
     value: invulhulp-data-mi
+  - name: LANCEDB_BLOB_CONTAINER
+    value: lancedb
   # Identity for that mount. It sits on the Container Apps environment, not on
   # the app, so the backend itself can't use it.
   - name: FILES_IDENTITY
     value: id-invulhulp-files-inno-d
-  - name: MOUNT_CHECK_JOB
-    value: caj-invulhulp-mountcheck
   # User-assigned identity of the backend: reads and writes the LanceDB
   # container without a storage key.
   - name: BACKEND_IDENTITY
@@ -145,10 +140,8 @@ stages:
             displayName: Provision persistent storage
             env:
               RESOURCE_GROUP: $(RESOURCE_GROUP)
-              CONTAINER_APP_ENV: $(CONTAINER_APP_ENV)
               STORAGE_ACCOUNT: $(STORAGE_ACCOUNT)
               FILE_SHARE: $(FILE_SHARE)
-              STORAGE_MOUNT_NAME: $(STORAGE_MOUNT_NAME)
               LANCEDB_BLOB_CONTAINER: $(LANCEDB_BLOB_CONTAINER)
               BACKEND_IDENTITY: $(BACKEND_IDENTITY)
             inputs:
@@ -160,7 +153,7 @@ stages:
                 LOCATION=$(az group show --name "$RESOURCE_GROUP" --query location -o tsv)
 
                 # Only when missing: create on an existing account sends its settings
-                # again, and must not undo SMB OAuth (or, later, the disabled keys).
+                # again, and must not undo the ones below.
                 if ! az storage account show -n "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
                   az storage account create \
                     --name "$STORAGE_ACCOUNT" \
@@ -172,11 +165,14 @@ stages:
                     --output none
                 fi
 
-                # Only for the Azure Files mount below; blob access uses the identity.
-                STORAGE_KEY=$(az storage account keys list \
-                  --account-name "$STORAGE_ACCOUNT" \
+                # Everything signs in with an identity: no shared keys, and SMB OAuth for
+                # the /data mount.
+                az storage account update \
+                  --name "$STORAGE_ACCOUNT" \
                   --resource-group "$RESOURCE_GROUP" \
-                  --query "[0].value" -o tsv)
+                  --allow-shared-key-access false \
+                  --enable-smb-oauth true \
+                  --output none
 
                 az storage share-rm create \
                   --storage-account "$STORAGE_ACCOUNT" \
@@ -221,36 +217,20 @@ stages:
                   sleep 90
                 fi
 
-                # Register the share on the Container Apps environment so apps
-                # can mount it as an AzureFile volume.
-                az containerapp env storage set \
-                  --name "$CONTAINER_APP_ENV" \
-                  --resource-group "$RESOURCE_GROUP" \
-                  --storage-name "$STORAGE_MOUNT_NAME" \
-                  --azure-file-account-name "$STORAGE_ACCOUNT" \
-                  --azure-file-account-key "$STORAGE_KEY" \
-                  --azure-file-share-name "$FILE_SHARE" \
-                  --access-mode ReadWrite \
-                  --output none
-
-          # Runs once, on the deploy that moves the backend to DATA_MOUNT_NAME.
-          # Any failure stops the pipeline before the backend is touched.
+          # Only does something when the backend doesn't have the mount yet, such as
+          # in a new environment.
           - task: AzureCLI@2
-            displayName: Prepare identity-based /data mount
+            displayName: Set up /data mount
             timeoutInMinutes: 45
             env:
               # Own folder, so the agent's shared az extensions stay as they are.
               AZURE_EXTENSION_DIR: $(Agent.TempDirectory)/azext
-              IMAGE_TAG: $(Build.SourceVersion)
             inputs:
               azureSubscription: $(AZURE_SERVICE_CONNECTION)
               scriptType: bash
               scriptLocation: inlineScript
               inlineScript: |
                 set -euo pipefail
-                if [ "$DATA_MOUNT_NAME" = "$STORAGE_MOUNT_NAME" ]; then
-                  echo "The backend uses the key-based mount; nothing to prepare."; exit 0
-                fi
                 APPS=$(az containerapp list -g "$RESOURCE_GROUP" --query "[].name" -o tsv)
                 if grep -qx "$BACKEND_APP" <<<"$APPS"; then
                   CURRENT=$(az containerapp show -n "$BACKEND_APP" -g "$RESOURCE_GROUP" \
@@ -260,22 +240,13 @@ stages:
                   fi
                 fi
 
-                echo "── Snapshot of the share"
-                az storage share-rm snapshot --storage-account "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" \
-                  -n "$FILE_SHARE" --query "{share:name, snapshot:snapshotTime}" -o json
-
                 # --azure-file-identity only exists in the extension. Pinned to the
                 # version the mount test passed with (2026-12-23).
                 az extension add --name containerapp --version 1.3.0b6 --allow-preview true --only-show-errors
-                TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
                 LOCATION=$(az group show -n "$RESOURCE_GROUP" --query location -o tsv)
-                ENV_ID=$(az containerapp env show -n "$CONTAINER_APP_ENV" -g "$RESOURCE_GROUP" --query id -o tsv)
-                ENV_LOCATION=$(az containerapp env show -n "$CONTAINER_APP_ENV" -g "$RESOURCE_GROUP" --query location -o tsv)
                 STORAGE_ID=$(az storage account show -n "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" --query id -o tsv)
 
                 echo "── Identity and role"
-                # An extra way to sign in; the key-based mount keeps working.
-                az storage account update -n "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" --enable-smb-oauth true -o none
                 if ! az identity show -n "$FILES_IDENTITY" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
                   az identity create -n "$FILES_IDENTITY" -g "$RESOURCE_GROUP" -l "$LOCATION" -o none
                 fi
@@ -307,70 +278,6 @@ stages:
                   --storage-name "$DATA_MOUNT_NAME" --storage-type AzureFile --access-mode ReadWrite \
                   --azure-file-account-name "$STORAGE_ACCOUNT" --azure-file-share-name "$FILE_SHARE" \
                   --azure-file-identity "$UAMI_ID" -o none
-
-                echo "── Check both mounts side by side (scripts/mount-switch-check.py)"
-                ACR=$(az acr list -g "$RESOURCE_GROUP" --query "[0].loginServer" -o tsv)
-                ACR_USER=$(az acr credential show -n "${ACR%%.*}" --query username -o tsv)
-                ACR_PASS=$(az acr credential show -n "${ACR%%.*}" --query "passwords[0].value" -o tsv)
-                export ENV_ID ENV_LOCATION ACR ACR_USER ACR_PASS
-                python3 - > "$TMP/job.yaml" <<'PY'
-                import json, os
-                e = os.environ
-                script = open("scripts/mount-switch-check.py", encoding="utf-8").read()
-                mounts = {"old": e["STORAGE_MOUNT_NAME"], "new": e["DATA_MOUNT_NAME"]}
-                job = {   # JSON is valid YAML
-                    "location": e["ENV_LOCATION"],
-                    "properties": {
-                        "environmentId": e["ENV_ID"],
-                        "configuration": {
-                            "triggerType": "Manual",
-                            "replicaTimeout": 600,
-                            "replicaRetryLimit": 0,
-                            "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
-                            "secrets": [{"name": "acr-password", "value": e["ACR_PASS"]}],
-                            "registries": [{"server": e["ACR"], "username": e["ACR_USER"], "passwordSecretRef": "acr-password"}],
-                        },
-                        "template": {
-                            "containers": [{
-                                "name": "main",
-                                "image": f'{e["ACR"]}/{e["BACKEND_IMAGE"]}:{e["IMAGE_TAG"]}',
-                                "command": ["/app/.venv/bin/python", "-c", script],
-                                "resources": {"cpu": 0.5, "memory": "1Gi"},
-                                "env": [{"name": "OLD_ROOT", "value": "/old"}, {"name": "NEW_ROOT", "value": "/new"}],
-                                "volumeMounts": [{"volumeName": n, "mountPath": f"/{n}"} for n in mounts],
-                            }],
-                            "volumes": [{"name": n, "storageType": "AzureFile", "storageName": m} for n, m in mounts.items()],
-                        },
-                    },
-                }
-                print(json.dumps(job))
-                PY
-                if az containerapp job show -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
-                  az containerapp job delete -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" --yes -o none
-                fi
-                az containerapp job create -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" --yaml "$TMP/job.yaml" -o none
-
-                run_job() {   # starts the job and waits for that execution
-                  local ex status=""
-                  ex=$(az containerapp job start -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" --query name -o tsv) || return 1
-                  for _ in $(seq 1 70); do
-                    status=$(az containerapp job execution show -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" \
-                      --job-execution-name "$ex" --query properties.status -o tsv 2>/dev/null || true)
-                    echo "$ex: ${status:-unknown}"
-                    case "$status" in Succeeded) return 0 ;; Failed|Stopped|Degraded) return 1 ;; esac
-                    sleep 10
-                  done
-                  return 1
-                }
-                for i in 1 2 3; do   # new roles can take minutes to reach the file service
-                  run_job && break
-                  # The job stays, so its logs can be read.
-                  [ "$i" -lt 3 ] || { echo "##[error]Mount check failed; the backend was not changed. Logs: portal > $MOUNT_CHECK_JOB > Execution history"; exit 1; }
-                  sleep 60
-                done
-                az containerapp job delete -n "$MOUNT_CHECK_JOB" -g "$RESOURCE_GROUP" --yes -o none \
-                  || echo "##[warning]Could not remove $MOUNT_CHECK_JOB"
-                echo "Mount check passed; the next step moves the backend to $DATA_MOUNT_NAME."
 
           - task: AzureCLI@2
             displayName: Deploy backend
