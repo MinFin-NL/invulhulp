@@ -48,6 +48,12 @@ variables:
     value: invulhulp-data
   - name: LANCEDB_BLOB_CONTAINER
     value: lancedb
+  # User-assigned identity of the backend: reads and writes the LanceDB
+  # container without a storage key. The /data mount still uses the account
+  # key; mounting Azure Files with an identity is in preview (2026-12) and
+  # needs an identity on the shared Container Apps environment.
+  - name: BACKEND_IDENTITY
+    value: id-invulhulp-inno-d
   # Sizing (--cpu/--memory/--min-replicas/--max-replicas in the Deploy stage;
   # keep create and update in sync, create only runs once):
   # - Backend 0.5 vCPU / 1Gi: memory peaked at 579 MiB (30 days to 2026-12-22),
@@ -135,6 +141,7 @@ stages:
               FILE_SHARE: $(FILE_SHARE)
               STORAGE_MOUNT_NAME: $(STORAGE_MOUNT_NAME)
               LANCEDB_BLOB_CONTAINER: $(LANCEDB_BLOB_CONTAINER)
+              BACKEND_IDENTITY: $(BACKEND_IDENTITY)
             inputs:
               azureSubscription: $(AZURE_SERVICE_CONNECTION)
               scriptType: bash
@@ -153,6 +160,7 @@ stages:
                   --min-tls-version TLS1_2 \
                   --output none
 
+                # Only for the Azure Files mount below; blob access uses the identity.
                 STORAGE_KEY=$(az storage account keys list \
                   --account-name "$STORAGE_ACCOUNT" \
                   --resource-group "$RESOURCE_GROUP" \
@@ -166,11 +174,40 @@ stages:
                   --output none
 
                 # Blob container for LanceDB (accessed via az:// from the app).
-                az storage container create \
-                  --account-name "$STORAGE_ACCOUNT" \
-                  --account-key "$STORAGE_KEY" \
+                # container-rm goes through Azure Resource Manager, so it needs no key.
+                CONTAINER_EXISTS=$(az storage container-rm exists \
+                  --storage-account "$STORAGE_ACCOUNT" \
+                  --resource-group "$RESOURCE_GROUP" \
                   --name "$LANCEDB_BLOB_CONTAINER" \
-                  --output none
+                  --query exists -o tsv)
+                if [ "$CONTAINER_EXISTS" != "true" ]; then
+                  az storage container-rm create \
+                    --storage-account "$STORAGE_ACCOUNT" \
+                    --resource-group "$RESOURCE_GROUP" \
+                    --name "$LANCEDB_BLOB_CONTAINER" \
+                    --output none
+                fi
+
+                # Backend identity, with access to the LanceDB container only.
+                if ! az identity show -n "$BACKEND_IDENTITY" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
+                  az identity create -n "$BACKEND_IDENTITY" -g "$RESOURCE_GROUP" -l "$LOCATION" -o none
+                fi
+                UAMI_PRINCIPAL=$(az identity show -n "$BACKEND_IDENTITY" -g "$RESOURCE_GROUP" --query principalId -o tsv)
+                STORAGE_ID=$(az storage account show -n "$STORAGE_ACCOUNT" -g "$RESOURCE_GROUP" --query id -o tsv)
+                CONTAINER_SCOPE="$STORAGE_ID/blobServices/default/containers/$LANCEDB_BLOB_CONTAINER"
+                BLOB_ROLE="Storage Blob Data Contributor"
+                GRANTED=$(az role assignment list --assignee "$UAMI_PRINCIPAL" --role "$BLOB_ROLE" --scope "$CONTAINER_SCOPE" --query '[0].id' -o tsv)
+                if [ -z "$GRANTED" ]; then
+                  for i in 1 2 3 4 5 6; do   # a brand-new principal can take a while to show up in Entra ID
+                    az role assignment create --assignee-object-id "$UAMI_PRINCIPAL" \
+                      --assignee-principal-type ServicePrincipal --role "$BLOB_ROLE" \
+                      --scope "$CONTAINER_SCOPE" -o none && break
+                    [ "$i" -lt 6 ] || { echo "##[error]Could not grant $BACKEND_IDENTITY access to $LANCEDB_BLOB_CONTAINER"; exit 1; }
+                    sleep 15
+                  done
+                  echo "Granted $BLOB_ROLE to $BACKEND_IDENTITY; waiting 90 s for it to propagate."
+                  sleep 90
+                fi
 
                 # Register the share on the Container Apps environment so apps
                 # can mount it as an AzureFile volume.
@@ -195,6 +232,7 @@ stages:
               STORAGE_MOUNT_NAME: $(STORAGE_MOUNT_NAME)
               STORAGE_ACCOUNT: $(STORAGE_ACCOUNT)
               LANCEDB_BLOB_CONTAINER: $(LANCEDB_BLOB_CONTAINER)
+              BACKEND_IDENTITY: $(BACKEND_IDENTITY)
               AZURE_OPENAI_EMBEDDING_ENDPOINT: $(AZURE_OPENAI_EMBEDDING_ENDPOINT)
               AZURE_OPENAI_EMBEDDING_API_KEY: $(AZURE_OPENAI_EMBEDDING_API_KEY)
               KEYCLOAK_APP: $(KEYCLOAK_APP)
@@ -228,14 +266,24 @@ stages:
                 echo "Using Keycloak discovery: $OIDC_DISCOVERY_URL"
 
                 # LanceDB lives in Blob storage (the SMB /data mount can't host
-                # it — see the storage comment in the variables block).
-                STORAGE_KEY=$(az storage account keys list \
-                  --account-name "$STORAGE_ACCOUNT" \
-                  --resource-group "$RESOURCE_GROUP" \
-                  --query "[0].value" -o tsv)
+                # it — see the storage comment in the variables block). Lance signs in
+                # with the backend's managed identity: AZURE_CLIENT_ID picks it, and
+                # AZURE_STORAGE_ACCOUNT_KEY must be absent or Lance uses the key.
+                UAMI_ID=$(az identity show -n "$BACKEND_IDENTITY" -g "$RESOURCE_GROUP" --query id -o tsv)
+                UAMI_CLIENT_ID=$(az identity show -n "$BACKEND_IDENTITY" -g "$RESOURCE_GROUP" --query clientId -o tsv)
+                if [ -z "$UAMI_ID" ] || [ -z "$UAMI_CLIENT_ID" ]; then
+                  echo "##[error]Managed identity '$BACKEND_IDENTITY' not found in $RESOURCE_GROUP." >&2
+                  exit 1
+                fi
                 LANCEDB_URI="az://${LANCEDB_BLOB_CONTAINER}"
 
                 if az containerapp show --name "$BACKEND_APP" --resource-group "$RESOURCE_GROUP" &>/dev/null; then
+                  az containerapp identity assign \
+                    --name "$BACKEND_APP" \
+                    --resource-group "$RESOURCE_GROUP" \
+                    --user-assigned "$UAMI_ID" \
+                    --output none || exit 1
+
                   az containerapp secret set \
                     --name "$BACKEND_APP" \
                     --resource-group "$RESOURCE_GROUP" \
@@ -244,8 +292,7 @@ stages:
                       "openai-embedding-api-key=${AZURE_OPENAI_EMBEDDING_API_KEY}" \
                       "oidc-client-secret=${OIDC_CLIENT_SECRET}" \
                       "oidc-admin-client-secret=${OIDC_ADMIN_CLIENT_SECRET}" \
-                      "session-secret=${SESSION_SECRET}" \
-                      "storage-key=${STORAGE_KEY}"
+                      "session-secret=${SESSION_SECRET}"
 
                   az containerapp update \
                     --name "$BACKEND_APP" \
@@ -253,11 +300,12 @@ stages:
                     --image "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG" \
                     --cpu 0.5 --memory 1.0Gi \
                     --min-replicas 0 --max-replicas 1 \
+                    --remove-env-vars AZURE_STORAGE_ACCOUNT_KEY \
                     --set-env-vars \
                       "CORS_ORIGINS=*" \
                       "LANCEDB_PATH=${LANCEDB_URI}" \
                       "AZURE_STORAGE_ACCOUNT_NAME=${STORAGE_ACCOUNT}" \
-                      "AZURE_STORAGE_ACCOUNT_KEY=secretref:storage-key" \
+                      "AZURE_CLIENT_ID=${UAMI_CLIENT_ID}" \
                       "DOCS_PATH=/data/docs" \
                       "IMAGES_PATH=/data/images" \
                       "DOSSIERS_PATH=/data/dossiers" \
@@ -289,13 +337,14 @@ stages:
                     --registry-server "$ACR_LOGIN_SERVER" \
                     --registry-username "$ACR_USER" \
                     --registry-password "$ACR_PASS" \
+                    --user-assigned "$UAMI_ID" \
                     --ingress internal \
                     --target-port 8000 \
                     --env-vars \
                       "CORS_ORIGINS=*" \
                       "LANCEDB_PATH=${LANCEDB_URI}" \
                       "AZURE_STORAGE_ACCOUNT_NAME=${STORAGE_ACCOUNT}" \
-                      "AZURE_STORAGE_ACCOUNT_KEY=secretref:storage-key" \
+                      "AZURE_CLIENT_ID=${UAMI_CLIENT_ID}" \
                       "DOCS_PATH=/data/docs" \
                       "IMAGES_PATH=/data/images" \
                       "DOSSIERS_PATH=/data/dossiers" \
@@ -326,7 +375,6 @@ stages:
                       "oidc-client-secret=${OIDC_CLIENT_SECRET}" \
                       "oidc-admin-client-secret=${OIDC_ADMIN_CLIENT_SECRET}" \
                       "session-secret=${SESSION_SECRET}" \
-                      "storage-key=${STORAGE_KEY}" \
                     --cpu 0.5 --memory 1.0Gi \
                     --min-replicas 0 --max-replicas 1
                 fi

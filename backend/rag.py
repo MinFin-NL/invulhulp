@@ -9,8 +9,9 @@ Environment variables:
         directory or an object-store URI such as az://<container>/<path>.
         Azure Files (SMB) mounts are NOT supported: Lance commits manifests
         with rename-if-not-exists, which CIFS rejects (errno 95). In Azure,
-        point this at Blob storage and provide AZURE_STORAGE_ACCOUNT_NAME /
-        AZURE_STORAGE_ACCOUNT_KEY, which Lance reads from the environment.
+        point this at Blob storage and provide AZURE_STORAGE_ACCOUNT_NAME
+        plus AZURE_CLIENT_ID (the managed identity), which Lance reads from
+        the environment. Lance uses AZURE_STORAGE_ACCOUNT_KEY instead if set.
 """
 
 from __future__ import annotations
