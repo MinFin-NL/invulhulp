@@ -62,8 +62,9 @@ variables:
   # keep create and update in sync, create only runs once):
   # - Backend 0.5 vCPU / 1Gi: memory peaked at 579 MiB (30 days to 2026-12-22),
   #   so 0.5Gi would OOM. Max must stay 1: collab rooms live in memory.
-  # - Min 0 on both apps: collab clients wait up to 90s for a cold start before
-  #   they seed a dossier themselves (UNREACHABLE_SEED_S in
+  # - Min 1 on both apps: always on, so users don't hit a cold start. Restarts
+  #   still happen (deploys, crashes): collab clients wait up to 90s before they
+  #   seed a dossier themselves (UNREACHABLE_SEED_S in
   #   src/collab/dossierTransport.ts). Keep that above the real start-up time,
   #   or content can be duplicated.
   # PUBLIC_URL (frontend external URL) is supplied by the invulhulp-secrets variable
@@ -357,7 +358,7 @@ stages:
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$BACKEND_IMAGE:$IMAGE_TAG" \
                     --cpu 0.5 --memory 1.0Gi \
-                    --min-replicas 0 --max-replicas 1 \
+                    --min-replicas 1 --max-replicas 1 \
                     --remove-env-vars AZURE_STORAGE_ACCOUNT_KEY \
                     --set-env-vars \
                       "CORS_ORIGINS=*" \
@@ -434,7 +435,7 @@ stages:
                       "oidc-admin-client-secret=${OIDC_ADMIN_CLIENT_SECRET}" \
                       "session-secret=${SESSION_SECRET}" \
                     --cpu 0.5 --memory 1.0Gi \
-                    --min-replicas 0 --max-replicas 1
+                    --min-replicas 1 --max-replicas 1
                 fi
 
                 # Mount the Azure Files share at /data. The CLI has no flag for
@@ -505,7 +506,7 @@ stages:
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$FRONTEND_IMAGE:$IMAGE_TAG" \
                     --cpu 0.25 --memory 0.5Gi \
-                    --min-replicas 0 --max-replicas 1 \
+                    --min-replicas 1 --max-replicas 1 \
                     --set-env-vars "BACKEND_URL=${BACKEND_URL}"
                 else
                   az containerapp create \
@@ -520,7 +521,7 @@ stages:
                     --target-port 80 \
                     --env-vars "BACKEND_URL=${BACKEND_URL}" \
                     --cpu 0.25 --memory 0.5Gi \
-                    --min-replicas 0 --max-replicas 1
+                    --min-replicas 1 --max-replicas 1
                 fi
 
           - task: AzureCLI@2

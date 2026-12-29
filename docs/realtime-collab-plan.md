@@ -304,7 +304,7 @@ story, no sidecar: chosen.
   duplicate of what IndexedDB is about to hydrate.
 - **Fallback without a room sync:** 4 s when the browser is offline, 15 s when
   connected but silent, 90 s when online but unreachable. The last one covers a
-  cold start: both container apps scale to zero.
+  restart of both container apps (they normally keep one replica running).
 - **Why it matters over the old path:** the Pinia-snapshot + seed-once path
   *loses* an offline edit when the room already has state (seed-once skips, and
   the snapshot doesn't merge). IndexedDB keeps the offline edit as CRDT ops that

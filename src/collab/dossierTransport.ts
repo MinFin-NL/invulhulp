@@ -53,8 +53,8 @@ const SLOW_SYNC_S = 2
 const OFFLINE_SEED_S = 4
 /** Connected, but the room never syncs (broken server). */
 const SILENT_ROOM_SEED_S = 15
-/** Online, but no connection. Both container apps scale to zero; one after the
- *  other they took up to ~70s to start (measured 2026-12-22). */
+/** Online, but no connection, e.g. while the container apps restart. One after
+ *  the other they took up to ~70s to start (measured 2026-12-22). */
 const UNREACHABLE_SEED_S = 90
 
 function stopSeedWait(dossierId: string): void {
