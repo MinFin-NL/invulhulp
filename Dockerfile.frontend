@@ -12,8 +12,10 @@ RUN npm run build
 # Stage 2: serve with nginx
 FROM nginx:alpine AS serve
 
+# Security: pull the current alpine errata at build time (Defender for Cloud
+# findings on the nginx base: nginx 1.31.9, busybox 1.37.0-r35, zlib 1.4).
 # Install envsubst (included in nginx:alpine via gettext)
-RUN apk add --no-cache gettext
+RUN apk upgrade --no-cache && apk add --no-cache gettext
 
 COPY nginx.conf /etc/nginx/templates/default.conf.template
 
